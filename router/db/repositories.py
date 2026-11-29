@@ -802,7 +802,7 @@ class MemoryRepository:
                             confidence,
                         )
                         self._set_presence(app_id, user_id, True)
-                    return _record_to_memory(updated), "deduplicated"
+                        return _record_to_memory(updated), "deduplicated"
 
                     if 0.78 <= sim < 0.90 and nearest["category"] == cat:
                         inserted = await conn.fetchrow(
