@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 from contextlib import asynccontextmanager
 import codecs
 import json
@@ -11,7 +13,7 @@ import time
 from typing import Any
 
 # pyrefly: ignore[missing-import]
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 # pyrefly: ignore[missing-import]
 from fastapi.middleware.cors import CORSMiddleware
 # pyrefly: ignore[missing-import]
@@ -340,7 +342,7 @@ def create_app(
         backends_ok = True
 
         for model_id, base_url in cfg.models.items():
-            is_optional = model_id in cfg.video_models
+            is_optional = model_id in cfg.video_models or model_id in cfg.audio_models
             try:
                 resp = await client.get(f"{base_url}/health", timeout=3.0)
                 statuses[model_id] = (
@@ -382,6 +384,9 @@ def create_app(
             elif model_id in cfg.video_models:
                 m_type = "video"
                 owner = "stable-diffusion.cpp"
+            elif model_id in cfg.audio_models:
+                m_type = "audio"
+                owner = "llama.cpp"
             else:
                 m_type = "base"
                 owner = "llama.cpp"
@@ -822,6 +827,204 @@ def create_app(
                 "Content-Disposition": f'inline; filename="{job_id}.mp4"',
             },
         )
+
+    @fastapi_app.post("/v1/audio/transcriptions")
+    async def audio_transcriptions(
+        request: Request,
+        file: UploadFile = File(...),
+        model: str = Form(default=""),
+        language: str = Form(default=""),
+        prompt: str = Form(default=""),
+    ) -> Response:
+        scope = await resolve_request_scope(request)
+        cfg: RouterConfig = request.app.state.config
+        requested_model = model.strip() or cfg.default_audio_model
+        allowed_models = scope.app_settings.get("allowed_models")
+        if isinstance(allowed_models, list) and allowed_models and requested_model not in allowed_models:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Model/agent '{requested_model}' is not permitted for this app",
+            )
+        if requested_model not in cfg.audio_models or requested_model not in cfg.models:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": f"Unknown audio model '{requested_model}'",
+                    "available_audio_models": sorted(cfg.audio_models),
+                },
+            )
+
+        audio_bytes = await file.read()
+        if not audio_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded audio file is empty")
+        filename = (file.filename or "audio.wav").lower()
+        audio_format = filename.rsplit(".", 1)[-1] if "." in filename else "wav"
+        encoded = base64.b64encode(audio_bytes).decode("ascii")
+
+        sys_instruction = "Perform ASR"
+        if language.strip():
+            sys_instruction += f" in {language.strip()}"
+        sys_instruction += ". Return only the transcript."
+        if prompt.strip():
+            sys_instruction += f" Context: {prompt.strip()}"
+
+        chat_payload = {
+            "model": requested_model,
+            "temperature": 0.0,
+            "messages": [
+                {"role": "system", "content": sys_instruction},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "<__media__>"},
+                        {
+                            "type": "input_audio",
+                            "input_audio": {"data": encoded, "format": audio_format},
+                        },
+                    ],
+                },
+            ],
+        }
+        audio_base = cfg.models[requested_model]
+        client: httpx.AsyncClient = request.app.state.client
+        worker: MemoryWorker = request.app.state.worker
+        worker.notify_inference_start()
+        try:
+            resp = await client.post(
+                f"{audio_base}/v1/chat/completions",
+                json=chat_payload,
+                timeout=120.0,
+            )
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"Audio backend unreachable: {exc}") from exc
+        finally:
+            worker.notify_inference_end()
+
+        if resp.status_code != 200:
+            return Response(
+                content=resp.content,
+                status_code=resp.status_code,
+                media_type=resp.headers.get("content-type", "application/json"),
+                headers={"X-App-Id": scope.app_id, "X-Routed-Model": requested_model},
+            )
+
+        body = resp.json()
+        choices = body.get("choices") or []
+        text = ((choices[0].get("message") or {}).get("content", "") if choices else "").strip()
+        return Response(
+            content=json.dumps({"text": text}),
+            status_code=200,
+            media_type="application/json",
+            headers={"X-App-Id": scope.app_id, "X-Routed-Model": requested_model},
+        )
+
+    @fastapi_app.post("/v1/audio/speech")
+    async def audio_speech(request: Request) -> Response:
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON request body") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="JSON body must be an object")
+
+        scope = await resolve_request_scope(request, payload, strip_router_fields=True)
+        cfg: RouterConfig = request.app.state.config
+        requested_model = str(payload.get("model") or cfg.default_audio_model)
+        allowed_models = scope.app_settings.get("allowed_models")
+        if isinstance(allowed_models, list) and allowed_models and requested_model not in allowed_models:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Model/agent '{requested_model}' is not permitted for this app",
+            )
+        if requested_model not in cfg.audio_models or requested_model not in cfg.models:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": f"Unknown audio model '{requested_model}'",
+                    "available_audio_models": sorted(cfg.audio_models),
+                },
+            )
+
+        text_input = str(payload.get("input") or "").strip()
+        if not text_input:
+            raise HTTPException(status_code=400, detail="'input' text is required for speech synthesis")
+
+        tts_payload: dict[str, Any] = {"input": text_input}
+        if payload.get("voice"):
+            tts_payload["voice"] = payload["voice"]
+        if payload.get("response_format"):
+            tts_payload["response_format"] = payload["response_format"]
+
+        audio_base = cfg.models[requested_model]
+        client: httpx.AsyncClient = request.app.state.client
+        worker: MemoryWorker = request.app.state.worker
+        worker.notify_inference_start()
+        try:
+            resp = await client.post(f"{audio_base}/tts", json=tts_payload, timeout=120.0)
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"Audio backend unreachable: {exc}") from exc
+        finally:
+            worker.notify_inference_end()
+
+        return Response(
+            content=resp.content,
+            status_code=resp.status_code,
+            media_type=resp.headers.get("content-type", "audio/wav"),
+            headers={"X-App-Id": scope.app_id, "X-Routed-Model": requested_model},
+        )
+
+    @fastapi_app.websocket("/v1/realtime")
+    async def realtime_audio_proxy(websocket: WebSocket) -> None:
+        cfg: RouterConfig = websocket.app.state.config
+        requested_model = websocket.query_params.get("model") or cfg.default_audio_model
+        audio_base = cfg.models.get(requested_model)
+        if not audio_base or requested_model not in cfg.audio_models:
+            await websocket.close(code=1008, reason=f"Unknown audio model '{requested_model}'")
+            return
+
+        if cfg.auth_mode == "strict":
+            auth_header = websocket.headers.get("authorization", "")
+            token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else websocket.query_params.get("api_key", "")
+            if not token:
+                await websocket.close(code=1008, reason="Authentication required")
+                return
+
+        try:
+            import websockets  # type: ignore[import-not-found]
+        except ImportError:
+            await websocket.close(code=1011, reason="websockets package not installed")
+            return
+
+        await websocket.accept()
+        ws_url = audio_base.replace("http://", "ws://", 1).replace("https://", "wss://", 1) + "/v1/realtime"
+        try:
+            async with websockets.connect(ws_url) as upstream_ws:
+                async def client_to_upstream() -> None:
+                    while True:
+                        msg = await websocket.receive()
+                        if msg.get("type") == "websocket.disconnect":
+                            break
+                        if msg.get("text") is not None:
+                            await upstream_ws.send(msg["text"])
+                        elif msg.get("bytes") is not None:
+                            await upstream_ws.send(msg["bytes"])
+
+                async def upstream_to_client() -> None:
+                    async for data in upstream_ws:
+                        if isinstance(data, bytes):
+                            await websocket.send_bytes(data)
+                        else:
+                            await websocket.send_text(data)
+
+                await asyncio.gather(client_to_upstream(), upstream_to_client())
+        except WebSocketDisconnect:
+            pass
+        except Exception as exc:
+            logger.warning("Realtime audio proxy closed with error: %s", exc)
+            try:
+                await websocket.close(code=1011)
+            except Exception:
+                pass
 
     UI_DIR.mkdir(parents=True, exist_ok=True)
     fastapi_app.mount(

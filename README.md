@@ -192,7 +192,7 @@ All tenant endpoints enforce strict `(app_id, user_id)` isolation:
 | Category | Endpoints | Description |
 | --- | --- | --- |
 | **Health & Models** | `GET /health` · `GET /v1/models` | Backend health, DB migration count, worker queue depth, model/agent list |
-| **Inference** | `POST /v1/chat/completions` · `POST /v1/completions` · `POST /v1/embeddings` · `POST /v1/videos/generations` | OpenAI-compatible chat (REST & SSE, including `model: "auto"` routing), raw completion, `384`-d embeddings, and async video jobs |
+| **Inference** | `POST /v1/chat/completions` · `POST /v1/completions` · `POST /v1/embeddings` · `POST /v1/videos/generations` · `POST /v1/audio/transcriptions` · `POST /v1/audio/speech` · `WS /v1/realtime` | OpenAI-compatible chat (REST & SSE, including `model: "auto"` routing), raw completion, `384`-d embeddings, async video jobs, STT/TTS, and live voice WebSocket |
 | **Video Jobs** | `GET /v1/videos/{id}` · `GET /v1/videos/{id}/content` | Poll CPU video generation job status and stream the rendered `.mp4` |
 | **App Management** | `GET /v1/apps/me` · `POST /v1/apps` · `GET /v1/apps` · `POST /v1/apps/{id}/rotate-key` · `DELETE /v1/apps/{id}` | App self-inspection (with `token_usage`), registration, key rotation, revocation |
 | **Token Usage** | `GET /v1/usage` · `GET /v1/usage/users` · `GET /v1/apps/{id}/usage` | App & user token totals, per-model/per-source/daily breakdowns, user usage list |
@@ -225,3 +225,4 @@ uv run pytest -v router/tests/
 ## Documentation
 - **[Model & Memory Integration Guide (`docs/model-integration.md`)](docs/model-integration.md)** — Connection settings, multi-tenant header/SDK mapping, explicit memory CRUD, and production-ready Python & TypeScript agentic harnesses (`LocalModelHarness` / `AIModelHarness`).
 - **[CPU Video Generation Guide (`docs/video-gen.md`)](docs/video-gen.md)** — Downloading Wan 2.1 1.3B into `./models/video/`, running the `video-gen` sidecar (`docker compose --profile video`), `model: "auto"` routing, and standalone `sd-cli` tuning.
+- **[STT, TTS & Voice Chat Guide (`docs/stt-tts.md`)](docs/stt-tts.md)** — Running `LiquidAI/LFM3-Audio-2B` (`docker compose --profile audio`) for `/v1/audio/transcriptions`, `/v1/audio/speech`, `/v1/realtime`, and standalone 8 GB RAM voice setups.

@@ -52,6 +52,14 @@ _SUMMARY_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+_AUDIO_PATTERN = re.compile(
+    r"\b(?:"
+    r"(?:text[\s-]+to[\s-]+speech|tts|read\s+(?:this\s+)?aloud|speak\s+(?:this|aloud)|synthesize\s+speech)"
+    r"|(?:transcribe\s+(?:this\s+)?audio|speech[\s-]+to[\s-]+text|asr)"
+    r")\b",
+    re.IGNORECASE,
+)
+
 _CLASSIFIER_SYSTEM_PROMPT = (
     "Classify the user request into exactly one label from: "
     "video, code, sql, json, review, summary, translate, chat. "
@@ -75,6 +83,18 @@ class RouteDecision:
     target_id: str
     modality: str  # "video" | "chat"
     reason: str
+
+
+def _has_audio_input(payload: dict[str, Any]) -> bool:
+    for msg in payload.get("messages") or []:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") in {"input_audio", "audio"}:
+                    return True
+    return False
 
 
 def _extract_latest_user_prompt(payload: dict[str, Any]) -> str:
@@ -145,6 +165,11 @@ async def select_target_for_request(
         video_id = config.default_video_model
         if video_id in config.models and (not allowed_models or video_id in allowed_models):
             return RouteDecision(target_id=video_id, modality="video", reason="rule:video")
+
+    if _has_audio_input(payload) or _AUDIO_PATTERN.search(user_text):
+        audio_id = config.default_audio_model
+        if audio_id in config.models and (not allowed_models or audio_id in allowed_models):
+            return RouteDecision(target_id=audio_id, modality="chat", reason="rule:audio")
 
     rule_checks = (
         (_REVIEW_PATTERN, "code-reviewer", "rule:review"),

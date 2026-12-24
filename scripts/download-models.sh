@@ -4,10 +4,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODELS_DIR="$(dirname "$SCRIPT_DIR")/models"
 VIDEO_MODELS_DIR="$MODELS_DIR/video"
+AUDIO_MODELS_DIR="$MODELS_DIR/audio"
 mkdir -p "$MODELS_DIR"
 
 WITH_VIDEO=false
 VIDEO_ONLY=false
+WITH_AUDIO=false
+AUDIO_ONLY=false
 
 for arg in "$@"; do
   case "$arg" in
@@ -18,11 +21,25 @@ for arg in "$@"; do
       WITH_VIDEO=true
       VIDEO_ONLY=true
       ;;
+    --with-audio)
+      WITH_AUDIO=true
+      ;;
+    --audio-only)
+      WITH_AUDIO=true
+      AUDIO_ONLY=true
+      ;;
+    --all)
+      WITH_VIDEO=true
+      WITH_AUDIO=true
+      ;;
     -h|--help)
-      echo "Usage: $0 [--with-video | --video-only]"
+      echo "Usage: $0 [--with-video | --video-only | --with-audio | --audio-only | --all]"
       echo "  (default)     Download core LLM & embedding GGUF models into ./models/"
       echo "  --with-video  Also download Wan 2.1 1.3B video models into ./models/video/"
       echo "  --video-only  Download only Wan 2.1 1.3B video models into ./models/video/"
+      echo "  --with-audio  Also download LFM3-Audio-2B GGUF models into ./models/audio/"
+      echo "  --audio-only  Download only LFM3-Audio-2B GGUF models into ./models/audio/"
+      echo "  --all         Download core, video, and audio models"
       exit 0
       ;;
     *)
@@ -50,7 +67,7 @@ download_if_missing() {
   echo "[done] $filename"
 }
 
-if [[ "$VIDEO_ONLY" == false ]]; then
+if [[ "$VIDEO_ONLY" == false && "$AUDIO_ONLY" == false ]]; then
   download_if_missing \
     "$MODELS_DIR" \
     "Llama-3.2-1B-Instruct-Q4_K_M.gguf" \
@@ -83,5 +100,18 @@ if [[ "$WITH_VIDEO" == true ]]; then
     "$VIDEO_MODELS_DIR" \
     "wan_2.1_vae.safetensors" \
     "https://huggingface.co/off-grid-ai/Video-Companions-GGUF/resolve/main/wan_2.1_vae.safetensors"
+fi
+
+if [[ "$WITH_AUDIO" == true ]]; then
+  mkdir -p "$AUDIO_MODELS_DIR"
+  if command -v hf >/dev/null 2>&1; then
+    echo "[download] LiquidAI/LFM3-Audio-2B-GGUF (Q4_K_M + mmproj) via hf"
+    hf download LiquidAI/LFM3-Audio-2B-GGUF --include "*Q4_K_M*" --include "*mmproj*" --local-dir "$AUDIO_MODELS_DIR"
+  elif command -v huggingface-cli >/dev/null 2>&1; then
+    echo "[download] LiquidAI/LFM3-Audio-2B-GGUF (Q4_K_M + mmproj) via huggingface-cli"
+    huggingface-cli download LiquidAI/LFM3-Audio-2B-GGUF --include "*Q4_K_M*" --include "*mmproj*" --local-dir "$AUDIO_MODELS_DIR"
+  else
+    echo "[info] hf/huggingface-cli not installed; lfm3-audio-2b will auto-download into ./models/audio/ on first 'docker compose --profile audio up'"
+  fi
 fi
 

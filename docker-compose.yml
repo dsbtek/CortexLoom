@@ -110,6 +110,7 @@ services:
       - COMPACT_MIN_MESSAGES=${COMPACT_MIN_MESSAGES:-8}
       - COMPACT_MIN_TOKENS=${COMPACT_MIN_TOKENS:-650}
       - VIDEO_GEN_URL=${VIDEO_GEN_URL:-http://video-gen:8080}
+      - AUDIO_MODEL_URL=${AUDIO_MODEL_URL:-http://lfm3-audio-2b:8080}
       - AUTO_ROUTE_CLASSIFIER=${AUTO_ROUTE_CLASSIFIER:-false}
     depends_on:
       - llama-3.2-1b
@@ -129,3 +130,28 @@ services:
       - VIDEO_MODELS_DIR=/models/video
       - VIDEO_OUTPUT_DIR=/videos
       - VIDEO_THREADS=${VIDEO_THREADS:-4}
+
+  lfm3-audio-2b:
+    profiles: ["audio"]
+    image: ghcr.io/ggml-org/llama.cpp:server
+    container_name: lfm3-audio-2b
+    restart: unless-stopped
+    volumes:
+      - ./models/audio:/models/audio:rw
+    environment:
+      - LLAMA_CACHE=/models/audio
+    command:
+      - -hf
+      - ${AUDIO_HF_MODEL:-LiquidAI/LFM3-Audio-2B-GGUF:Q4_K_M}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - -t
+      - "${LLAMA_THREADS:-4}"
+      - -c
+      - "${AUDIO_CTX_SIZE:-4096}"
+      - --temp
+      - "0"
+      - --alias
+      - lfm3-audio-2b

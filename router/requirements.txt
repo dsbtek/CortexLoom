@@ -3,3 +3,5 @@ uvicorn[standard]==0.34.0
 httpx==0.28.1
 asyncpg==0.30.0
 pgvector==0.3.6
+python-multipart>=0.0.9
+websockets>=13.0
