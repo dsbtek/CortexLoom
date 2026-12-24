@@ -39,6 +39,7 @@ from memory.tokens import (
     flatten_message_content,
 )
 from memory.worker import MemoryWorker, PostTurnJob
+from routing import _extract_latest_user_prompt, select_target_for_request
 from routes.apps import router as apps_router
 from routes.memories import router as memories_router
 from routes.sessions import router as sessions_router
@@ -316,6 +317,8 @@ def create_app(
             "X-Memories-Recalled",
             "X-Context-Tokens",
             "X-Router-Prep-Ms",
+            "X-Routed-Model",
+            "X-Route-Reason",
         ],
     )
 
@@ -337,16 +340,18 @@ def create_app(
         backends_ok = True
 
         for model_id, base_url in cfg.models.items():
+            is_optional = model_id in cfg.video_models
             try:
                 resp = await client.get(f"{base_url}/health", timeout=3.0)
                 statuses[model_id] = (
                     "ok" if resp.status_code == 200 else f"http_{resp.status_code}"
                 )
-                if resp.status_code != 200:
+                if resp.status_code != 200 and not is_optional:
                     backends_ok = False
             except httpx.HTTPError:
-                statuses[model_id] = "unreachable"
-                backends_ok = False
+                statuses[model_id] = "disabled" if is_optional else "unreachable"
+                if not is_optional:
+                    backends_ok = False
 
         db_health = await request.app.state.db.health_status()
         db_ok = db_health.get("status") in {"ok", "disabled"}
@@ -371,16 +376,35 @@ def create_app(
         data: list[dict[str, Any]] = []
 
         for model_id in cfg.models:
-            m_type = "embedding" if model_id in cfg.embedding_models else "base"
+            if model_id in cfg.embedding_models:
+                m_type = "embedding"
+                owner = "llama.cpp"
+            elif model_id in cfg.video_models:
+                m_type = "video"
+                owner = "stable-diffusion.cpp"
+            else:
+                m_type = "base"
+                owner = "llama.cpp"
             data.append(
                 {
                     "id": model_id,
                     "object": "model",
                     "created": now,
-                    "owned_by": "llama.cpp",
+                    "owned_by": owner,
                     "type": m_type,
                 }
             )
+
+        data.append(
+            {
+                "id": "auto",
+                "object": "model",
+                "created": now,
+                "owned_by": "cortexloom:router",
+                "type": "router",
+                "description": "Automatically selects chat, coding, or video model based on the request",
+            }
+        )
 
         for agent_id, agent_cfg in cfg.agents.items():
             data.append(
@@ -415,11 +439,72 @@ def create_app(
         )
         cfg: RouterConfig = request.app.state.config
         allowed_models = scope.app_settings.get("allowed_models")
+        allowed_list = allowed_models if isinstance(allowed_models, list) else None
+        client: httpx.AsyncClient = request.app.state.client
+
+        routed_reason: str | None = None
+        if str(payload.get("model") or "auto").strip().lower() == "auto":
+            decision = await select_target_for_request(cfg, client, payload, allowed_list)
+            payload["model"] = decision.target_id
+            routed_reason = decision.reason
+            if decision.modality == "video":
+                video_base = cfg.models.get(decision.target_id)
+                if not video_base:
+                    raise HTTPException(status_code=503, detail="Video backend not configured")
+                video_prompt = _extract_latest_user_prompt(payload)
+                if not video_prompt:
+                    raise HTTPException(status_code=400, detail="Video prompt cannot be empty")
+                try:
+                    v_resp = await client.post(
+                        f"{video_base}/generate",
+                        json={"prompt": video_prompt},
+                        timeout=10.0,
+                    )
+                except httpx.HTTPError as exc:
+                    raise HTTPException(status_code=502, detail=f"Video backend unreachable: {exc}") from exc
+                if v_resp.status_code >= 400:
+                    raise HTTPException(status_code=v_resp.status_code, detail=v_resp.text)
+                job_data = v_resp.json()
+                job_id = job_data["job_id"]
+                msg_content = (
+                    f"Video generation job queued (`{job_id}`, model `{decision.target_id}`).\n"
+                    f"- Status: `GET /v1/videos/{job_id}`\n"
+                    f"- Download MP4 (when completed): `GET /v1/videos/{job_id}/content`"
+                )
+                chat_resp = {
+                    "id": f"chatcmpl-{job_id}",
+                    "object": "chat.completion",
+                    "created": int(time.time()),
+                    "model": decision.target_id,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": msg_content},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "video_job": {
+                        **job_data,
+                        "status_url": f"/v1/videos/{job_id}",
+                        "content_url": f"/v1/videos/{job_id}/content",
+                    },
+                }
+                return Response(
+                    content=json.dumps(chat_resp),
+                    status_code=200,
+                    media_type="application/json",
+                    headers={
+                        "X-App-Id": scope.app_id,
+                        "X-Routed-Model": decision.target_id,
+                        "X-Route-Reason": decision.reason,
+                    },
+                )
+
         target_url, requested_id, agent_sys_prompt = _resolve_model_or_agent(
             cfg,
             payload,
             "/v1/chat/completions",
-            allowed_models if isinstance(allowed_models, list) else None,
+            allowed_list,
         )
 
         use_memory = bool(
@@ -441,7 +526,10 @@ def create_app(
         extra_headers: dict[str, str] = {
             "X-App-Id": scope.app_id,
             "X-Router-Prep-Ms": f"{prep_ms:.2f}",
+            "X-Routed-Model": requested_id,
         }
+        if routed_reason:
+            extra_headers["X-Route-Reason"] = routed_reason
         if scope.session_id:
             extra_headers["X-Session-Id"] = scope.session_id
         if assembled is not None:
@@ -623,6 +711,117 @@ def create_app(
     @fastapi_app.post("/v1/embeddings")
     async def embeddings(request: Request) -> Response:
         return await _proxy_simple(request, "/v1/embeddings", "embedding")
+
+    @fastapi_app.post("/v1/videos/generations")
+    async def create_video_generation(request: Request) -> Response:
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON request body") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="JSON body must be an object")
+
+        scope = await resolve_request_scope(request, payload, strip_router_fields=True)
+        cfg: RouterConfig = request.app.state.config
+        requested_model = str(payload.pop("model", None) or cfg.default_video_model)
+        allowed_models = scope.app_settings.get("allowed_models")
+        if isinstance(allowed_models, list) and allowed_models and requested_model not in allowed_models:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Model/agent '{requested_model}' is not permitted for this app",
+            )
+        if requested_model not in cfg.video_models or requested_model not in cfg.models:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": f"Unknown video model '{requested_model}'",
+                    "available_video_models": sorted(cfg.video_models),
+                },
+            )
+
+        video_base = cfg.models[requested_model]
+        client: httpx.AsyncClient = request.app.state.client
+        worker: MemoryWorker = request.app.state.worker
+        worker.notify_inference_start()
+        try:
+            resp = await client.post(f"{video_base}/generate", json=payload, timeout=15.0)
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"Video backend unreachable: {exc}") from exc
+        finally:
+            worker.notify_inference_end()
+
+        if resp.status_code < 400:
+            try:
+                data = resp.json()
+                job_id = data.get("job_id")
+                if job_id:
+                    data["status_url"] = f"/v1/videos/{job_id}"
+                    data["content_url"] = f"/v1/videos/{job_id}/content"
+                return Response(
+                    content=json.dumps(data),
+                    status_code=resp.status_code,
+                    media_type="application/json",
+                    headers={"X-App-Id": scope.app_id, "X-Routed-Model": requested_model},
+                )
+            except Exception:
+                pass
+
+        return Response(
+            content=resp.content,
+            status_code=resp.status_code,
+            media_type=resp.headers.get("content-type", "application/json"),
+            headers={"X-App-Id": scope.app_id, "X-Routed-Model": requested_model},
+        )
+
+    @fastapi_app.get("/v1/videos/{job_id}")
+    async def get_video_generation(job_id: str, request: Request) -> Response:
+        scope = await resolve_request_scope(request)
+        cfg: RouterConfig = request.app.state.config
+        video_base = cfg.models.get(cfg.default_video_model)
+        if not video_base:
+            raise HTTPException(status_code=503, detail="Video backend not configured")
+        client: httpx.AsyncClient = request.app.state.client
+        try:
+            resp = await client.get(f"{video_base}/jobs/{job_id}", timeout=10.0)
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"Video backend unreachable: {exc}") from exc
+        return Response(
+            content=resp.content,
+            status_code=resp.status_code,
+            media_type=resp.headers.get("content-type", "application/json"),
+            headers={"X-App-Id": scope.app_id},
+        )
+
+    @fastapi_app.get("/v1/videos/{job_id}/content")
+    async def get_video_content(job_id: str, request: Request) -> StreamingResponse:
+        scope = await resolve_request_scope(request)
+        cfg: RouterConfig = request.app.state.config
+        video_base = cfg.models.get(cfg.default_video_model)
+        if not video_base:
+            raise HTTPException(status_code=503, detail="Video backend not configured")
+        client: httpx.AsyncClient = request.app.state.client
+        req = client.build_request("GET", f"{video_base}/jobs/{job_id}/video")
+        try:
+            upstream = await client.send(req, stream=True)
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"Video backend unreachable: {exc}") from exc
+
+        async def iter_video():
+            try:
+                async for chunk in upstream.aiter_bytes():
+                    yield chunk
+            finally:
+                await upstream.aclose()
+
+        return StreamingResponse(
+            iter_video(),
+            status_code=upstream.status_code,
+            media_type=upstream.headers.get("content-type", "video/mp4"),
+            headers={
+                "X-App-Id": scope.app_id,
+                "Content-Disposition": f'inline; filename="{job_id}.mp4"',
+            },
+        )
 
     UI_DIR.mkdir(parents=True, exist_ok=True)
     fastapi_app.mount(

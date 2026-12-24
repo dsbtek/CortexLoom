@@ -24,6 +24,8 @@ Use this guide to connect any backend, frontend, CLI, or mobile application to t
 | `llama-3.2-1b` *(default)* | Chat / Completion | Fast general text, rolling summaries, lightweight tasks |
 | `qwen2.5-1.5b` | Chat / Completion | Coding, reasoning, structured JSON fact extraction |
 | `all-minilm-l6-v2` | Embeddings (`384`-dim) | Semantic memory recall, similarity search, RAG |
+| `wan2.1-t2v-1.3b` *(optional `--profile video`)* | Video (`sd-cli`) | Async Text-to-Video via `/v1/videos/generations` or `model: "auto"` (see [`docs/video-gen.md`](video-gen.md)) |
+| `auto` | Request Router | Automatically selects `coder`, `sql-assistant`, `json-extractor`, `code-reviewer`, `summarizer`, `translator`, `general-assistant`, or `wan2.1-t2v-1.3b` |
 
 ### Virtual Agents (Zero Extra RAM)
 | Agent ID | Backend | Default Temp | Purpose |

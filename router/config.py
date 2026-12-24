@@ -53,6 +53,9 @@ class RouterConfig:
     embedding_models: set[str]
     agents: dict[str, dict[str, Any]]
     database_url: str
+    video_models: set[str] = field(default_factory=set)
+    default_video_model: str = "wan2.1-t2v-1.3b"
+    auto_route_classifier: bool = False
     auth_mode: str = "dev"  # "dev" | "strict"
     admin_api_key: str = ""
     app_api_keys_seed: dict[str, str] = field(default_factory=dict)
@@ -99,7 +102,19 @@ def load_config(config_path: Path | None = None) -> RouterConfig:
         if os.getenv(env_key):
             models[model_id] = os.environ[env_key].rstrip("/")
 
+    if os.getenv("VIDEO_GEN_URL") and "wan2.1-t2v-1.3b" in models:
+        models["wan2.1-t2v-1.3b"] = os.environ["VIDEO_GEN_URL"].rstrip("/")
+
     embedding_models = set(raw.get("embedding_models", ["all-minilm-l6-v2"]))
+    video_models = set(raw.get("video_models", []))
+    default_video_model = os.getenv("DEFAULT_VIDEO_MODEL") or (
+        next(iter(video_models)) if video_models else "wan2.1-t2v-1.3b"
+    )
+    auto_route_classifier = os.getenv("AUTO_ROUTE_CLASSIFIER", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
     agents: dict[str, dict[str, Any]] = raw.get("agents", {})
     for agent_id, cfg in agents.items():
         backend = cfg.get("backend")
@@ -128,6 +143,9 @@ def load_config(config_path: Path | None = None) -> RouterConfig:
         default_model=default_model,
         models=models,
         embedding_models=embedding_models,
+        video_models=video_models,
+        default_video_model=default_video_model,
+        auto_route_classifier=auto_route_classifier,
         agents=agents,
         database_url=normalize_database_url(os.getenv("DATABASE_URL", ""), in_docker=in_docker),
         auth_mode=auth_mode,

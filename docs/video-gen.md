@@ -1,34 +1,120 @@
-Technical Setup Guide: CPU Video Generation with stable-diffusion.cpp
+# CPU Video Generation Guide (`stable-diffusion.cpp` + Wan 2.1 1.3B)
 
+This guide covers running **Wan 2.1 1.3B Text-to-Video** on CPU using `stable-diffusion.cpp`, integrated directly into **CortexLoom** via the shared `./models/video/` directory, the `video-gen` sidecar service, and request-based routing (`model: "auto"` or `/v1/videos/generations`).
 
-1. System Architecture & Environment Profile
+---
 
-• OS: Pop!_OS 24.04 LTS (x86_64)
-• CPU: Intel Core i7-4810MQ (4 Cores / 8 Threads, AVX2 / FMA3 instruction sets)
-• Memory: 15.52 GiB System RAM
-• Storage: ~934 GiB SSD
-• Compute Backend: Pure CPU (ggml with AVX2 acceleration). Legacy AMD Radeon HD 8790M (GCN 1.0) is bypassed due to lack of modern ROCm/Vulkan compute support.
+## 1. System Architecture & Environment Profile
 
-2. Prerequisites & Swap Memory Configuration
+- **OS**: Pop!_OS 24.04 LTS (`x86_64`)
+- **CPU**: Intel Core i7-4810MQ (4 Cores / 8 Threads, AVX2 / FMA3)
+- **Memory**: 15.52 GiB System RAM
+- **Storage**: ~934 GiB SSD
+- **Compute Backend**: Pure CPU (`ggml` with AVX2/FMA3 acceleration). Legacy AMD Radeon HD 8790M (GCN 1.0) is bypassed due to lack of modern ROCm/Vulkan compute support.
 
-Video diffusion models require roughly 5–8 GB for weights and encoders plus several gigabytes for intermediate latent frame buffers during VAE decoding. To prevent the Linux Out-Of-Memory (oom-killer) daemon from terminating the process, configure a 16 GB swapfile on your SSD before compiling or running inference.
+> [!IMPORTANT]
+> Video diffusion models require **~5–8 GB** for weights and text encoders plus several gigabytes for intermediate latent frame buffers during VAE decoding. Because CortexLoom's `llama.cpp` containers already use ~2.2–2.5 GiB RAM, `video-gen` runs `sd-cli` **on demand per job** and frees its memory immediately after each render. Configure a **16 GB SSD swapfile** before running video jobs.
 
-2.1 Install Build Dependencies
+---
 
-Open a terminal and install the C/C++ compiler toolchain, CMake, Git, and ffmpeg (for inspecting/converting output video):
-bash
-sudo apt update
-sudo apt install -y build-essential cmake git wget ffmpeg
-Use code with caution.
+## 2. Integrated CortexLoom Setup (Recommended)
 
-2.2 Configure a 16 GB SSD Swapfile
+### 2.1 Download Video Models into `./models/video/`
 
-Check your current memory and swap allocation:
-bash
+Video models are stored alongside the existing CortexLoom GGUF models under `./models/` (mounted read-only as `/models` in Docker Compose):
+
+```bash
+chmod +x scripts/download-models.sh
+./scripts/download-models.sh --with-video
+# Or download only the video models (~4.7 GB total):
+./scripts/download-models.sh --video-only
+```
+
+This downloads:
+- `models/video/Wan2.1-T2V-1.3B-calibrated-Q4_K_S.gguf` (~816 MB) — Quantized diffusion model
+- `models/video/umt5-xxl-encoder-Q4_K_M.gguf` (~3.66 GB) — Quantized UMT5-XXL text encoder
+- `models/video/wan_2.1_vae.safetensors` (~254 MB) — Wan 2.1 3D causal video VAE
+
+Verify all files are present:
+
+```bash
+ls -lh models/video/
+```
+
+### 2.2 Start CortexLoom with the `video` Profile
+
+```bash
+docker compose --profile video up -d --build
+```
+
+Check router and video worker health:
+
+```bash
+curl -s http://localhost:8080/health
+curl -s http://localhost:8080/v1/models
+```
+
+### 2.3 Generate Videos via the Router
+
+#### Option A: Direct Async Video API (`POST /v1/videos/generations`)
+
+```bash
+curl -s -X POST http://localhost:8080/v1/videos/generations \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "wan2.1-t2v-1.3b",
+    "prompt": "a cinematic drone shot of ocean waves crashing on rocky cliffs at sunset, high detail, 4k",
+    "negative_prompt": "blurry, distorted, low quality, static, watermark",
+    "width": 512,
+    "height": 320,
+    "frames": 17,
+    "steps": 15,
+    "cfg_scale": 6.0
+  }'
+```
+
+Poll job status and download the `.mp4` once `status` is `"completed"`:
+
+```bash
+curl -s http://localhost:8080/v1/videos/<JOB_ID>
+curl -L -o output.mp4 http://localhost:8080/v1/videos/<JOB_ID>/content
+```
+
+#### Option B: Request-Based Auto-Routing (`model: "auto"`)
+
+When `"model": "auto"` is passed to `POST /v1/chat/completions`, the router inspects the prompt intent and automatically selects the right backend (`coder`, `sql-assistant`, `json-extractor`, `code-reviewer`, `summarizer`, `translator`, `general-assistant`, or `wan2.1-t2v-1.3b`):
+
+```bash
+curl -s -D - -X POST http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "auto",
+    "messages": [
+      {"role": "user", "content": "Generate a short video of ocean waves crashing on rocky cliffs at sunset"}
+    ]
+  }'
+```
+
+The response includes `X-Routed-Model: wan2.1-t2v-1.3b`, `X-Route-Reason: rule:video`, and a `video_job` object containing `job_id`, `status_url`, and `content_url`.
+
+> [!TIP]
+> Set `AUTO_ROUTE_CLASSIFIER=true` in `.env` if you want ambiguous prompts to fall back to `llama-3.2-1b` intent classification after the fast deterministic rules.
+
+---
+
+## 3. Host Prerequisites & 16 GB SSD Swapfile
+
+### 3.1 Check Current Memory & Swap
+
+```bash
 free -h
-Use code with caution.
-If total swap is less than 16Gi, create and activate a dedicated swapfile:
-bash
+```
+
+### 3.2 Configure a 16 GB Swapfile
+
+If total swap is less than `16Gi`, create and activate a dedicated swapfile:
+
+```bash
 # Allocate a 16 GB swapfile
 sudo fallocate -l 16G /swapfile
 sudo chmod 600 /swapfile
@@ -37,118 +123,113 @@ sudo chmod 600 /swapfile
 sudo mkswap /swapfile
 sudo swapon /swapfile
 
-# Persist swap across reboots
-echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+# Persist swap across reboots (only if not already present)
+grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 
 # Reduce swappiness so Linux prioritizes physical RAM first
-echo 'vm.swappiness=10' | sudo tee -a /etc/sysctl.conf
-sudo sysctl -p
-Use code with caution.
+echo 'vm.swappiness=10' | sudo tee /etc/sysctl.d/99-swappiness.conf
+sudo sysctl --system
+```
 
-3. Compiling stable-diffusion.cpp for Haswell (AVX2)
+> [!NOTE]
+> On Btrfs or certain copy-on-write filesystems, `swapon /swapfile` may fail on `fallocate`-created files. Use `sudo dd if=/dev/zero of=/swapfile bs=1M count=16384 status=progress` as a fallback if needed.
 
-Compiling natively ensures binary compatibility with Pop!_OS 24.04's glibc version and enables -march=native optimizations for your i7-4810MQ's AVX2 and FMA3 registers.
-bash
-# Create a workspace directory
+---
+
+## 4. Standalone `stable-diffusion.cpp` CLI Reference
+
+If you prefer compiling and running `sd-cli` directly on the host (pointing at the same `./models/video/` directory):
+
+### 4.1 Install Build Dependencies & Compile (Haswell AVX2/FMA3)
+
+```bash
+sudo apt update
+sudo apt install -y build-essential cmake git curl ffmpeg
+
 mkdir -p ~/ai-video && cd ~/ai-video
-
-# Clone the repository with ggml submodules
-git clone --recursive https://github.com
+git clone --recursive https://github.com/leejet/stable-diffusion.cpp.git
 cd stable-diffusion.cpp
 
-# Configure and build with native CPU instruction optimizations
-mkdir build && cd build
+mkdir -p build && cd build
 cmake .. -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON
 cmake --build . --config Release -j4
-Use code with caution.
-Verify the compiled binary exists and executes:
-bash
+
 ./bin/sd-cli --help
-Use code with caution.
-(Note: Depending on the commit version, the binary is placed in either ./bin/sd-cli or ./sd-cli inside the build directory.)
+```
 
-4. Model & Companion File Acquisition
+> [!NOTE]
+> Depending on the `stable-diffusion.cpp` commit, the binary is placed at either `./bin/sd-cli` or `./sd-cli` inside `build/`.
 
-Create a dedicated models directory and download the quantized Wan 2.1 1.3B components (~4.7 GB total).
-bash
-mkdir -p ~/ai-video/models && cd ~/ai-video/models
+### 4.2 Baseline Smoke Test (`512x320`, 17 Frames)
 
-# 1. Quantized Diffusion Model (~816 MB)
-wget -c "https://huggingface.co"
+Before rendering on a laptop, set Pop!_OS to High Performance (`system76-power profile performance`):
 
-# 2. Quantized UMT5-XXL Text Encoder (~3.66 GB)
-wget -c "https://huggingface.co"
-
-# 3. Wan 2.1 Video VAE (~254 MB)
-wget -c "https://huggingface.co"
-Use code with caution.
-
-5. Inference Execution & Optimization Parameters
-
-Before starting a render, set your Pop!_OS power profile to High Performance via the COSMIC top-bar system menu (or via terminal using system76-power profile performance).
-
-5.1 Baseline Smoke Test (Fast Validation)
-
-Run a low-resolution, 17-frame generation first to validate memory stability and benchmark per-step speed on your CPU:
-bash
-cd ~/ai-video/stable-diffusion.cpp/build
-
+```bash
 ./bin/sd-cli -M vid_gen \
-  --diffusion-model ~/ai-video/models/Wan2.1-T2V-1.3B-calibrated-Q4_K_S.gguf \
-  --t5xxl ~/ai-video/models/umt5-xxl-encoder-Q4_K_M.gguf \
-  --vae ~/ai-video/models/wan_2.1_vae.safetensors \
+  --diffusion-model /path/to/ai-models/models/video/Wan2.1-T2V-1.3B-calibrated-Q4_K_S.gguf \
+  --t5xxl /path/to/ai-models/models/video/umt5-xxl-encoder-Q4_K_M.gguf \
+  --vae /path/to/ai-models/models/video/wan_2.1_vae.safetensors \
   -p "a cinematic drone shot of ocean waves crashing on rocky cliffs at sunset, high detail, 4k" \
   -n "blurry, distorted, low quality, static, watermark" \
   -W 512 -H 320 \
   --video-frames 17 \
+  --fps 16 \
   --steps 15 \
   --cfg-scale 6.0 \
   --sampling-method euler \
   --threads 4 \
   --fa \
   --vae-tiling \
-  -o ~/ai-video/test_output.mp4
-Use code with caution.
+  -o ./test_output.mp4
+```
 
-5.2 Production Quality Run (480p / ~2 Seconds)
+### 4.3 Production Quality Run (`832x480`, 33 Frames)
 
-Once the baseline succeeds, scale up to Wan 2.1's native 480p aspect ratio (832x480) and 33 frames:
-bash
+```bash
 ./bin/sd-cli -M vid_gen \
-  --diffusion-model ~/ai-video/models/Wan2.1-T2V-1.3B-calibrated-Q4_K_S.gguf \
-  --t5xxl ~/ai-video/models/umt5-xxl-encoder-Q4_K_M.gguf \
-  --vae ~/ai-video/models/wan_2.1_vae.safetensors \
+  --diffusion-model /path/to/ai-models/models/video/Wan2.1-T2V-1.3B-calibrated-Q4_K_S.gguf \
+  --t5xxl /path/to/ai-models/models/video/umt5-xxl-encoder-Q4_K_M.gguf \
+  --vae /path/to/ai-models/models/video/wan_2.1_vae.safetensors \
   -p "a cozy wooden cabin in a snowy pine forest at night, warm light glowing from windows, gentle snowfall" \
   -n "blurry, jittery, deformed, low contrast, static" \
   -W 832 -H 480 \
   --video-frames 33 \
+  --fps 16 \
   --steps 20 \
   --cfg-scale 6.0 \
   --sampling-method euler \
   --threads 4 \
   --fa \
   --vae-tiling \
-  -o ~/ai-video/cabin_480p.mp4
-Use code with caution.
+  -o ./cabin_480p.mp4
+```
 
-5.3 Flag Reference Table
+### 4.4 Flag Reference
 
+| Flag | Example Value | Technical Purpose |
+| --- | --- | --- |
+| `-M vid_gen` | — | Activates video diffusion pipeline mode. |
+| `--diffusion-model` | `Wan2.1-T2V-1.3B-calibrated-Q4_K_S.gguf` | Path to the quantized Wan 2.1 diffusion weights. |
+| `--t5xxl` | `umt5-xxl-encoder-Q4_K_M.gguf` | Path to the quantized UMT5-XXL text encoder. |
+| `--vae` | `wan_2.1_vae.safetensors` | Path to the causal 3D video VAE. |
+| `-W` / `-H` | `512` / `320` or `832` / `480` | Output width and height (must be multiples of 16). |
+| `--video-frames` | `17` or `33` | Wan's temporal VAE expects frame counts following `4n + 1` (e.g., 17, 33, 49). |
+| `--fps` | `16` | Output frame rate for the encoded MP4. |
+| `--threads` | `4` | Pins execution to 4 physical cores, avoiding SMT/Hyper-Threading cache thrashing. |
+| `--fa` | — | Enables Flash Attention (`--diffusion-fa` on some builds), lowering peak attention RAM usage. |
+| `--vae-tiling` | — | Processes spatial tiles sequentially during pixel decoding, preventing end-of-run OOM spikes. |
 
-Flag	Value	Technical Purpose
--M vid_gen	—	Activates video diffusion pipeline mode.
---threads	4	Pins execution to the i7-4810MQ's 4 physical cores, avoiding SMT/Hyper-Threading cache thrashing.
---fa	—	Enables Flash Attention, lowering peak attention-matrix RAM usage and accelerating CPU throughput.
---vae-tiling	—	Processes spatial tiles sequentially during final pixel decoding, preventing end-of-run OOM spikes.
---video-frames	17 or 33	Wan's temporal VAE expects frame counts following 4n + 1 (e.g., 17, 33, 49).
+---
 
+## 5. Monitoring & Troubleshooting
 
-6. Monitoring & Troubleshooting
+- **Monitor RAM & Thermal Throttling**: Run `watch -n 2 "free -h && sensors"` in a second terminal (`sudo apt install -y lm-sensors` if needed) to verify physical RAM stays below 15 GiB and CPU package temperatures stay under 95°C during sustained AVX2 loads.
+- **Out of Memory (`Killed` / exit code 137)**:
+  - Close heavy browsers before rendering, or stop idle LLM containers temporarily (`docker compose stop llama-3.2-1b qwen2.5-1.5b`).
+  - Lower `-W` and `-H` to smaller multiples of 16 (e.g., `512x320` or `640x368`) and keep `--video-frames 17`.
+  - Verify `swapon --show` lists your 16 GB `/swapfile`.
+- **Playback Compatibility**: If a media player struggles with the raw output encoding, re-encode to standard H.264:
 
-• Monitor RAM & Thermal Throttling: Open a second terminal and run watch -n 2 "free -h && sensors" (install lm-sensors if needed) to verify physical RAM stays below 15 GiB and CPU package temperatures stay under 95°C during sustained AVX2 loads.
-• Out of Memory (Killed message): Close browsers (Firefox/Chrome) before rendering, lower -W and -H to multiples of 16 (e.g., 640x368), or verify swapon --show lists your 16 GB /swapfile.
-• Playback Compatibility: If a media player struggles with raw output encoding, re-encode to standard H.264:bash
-ffmpeg -i ~/ai-video/cabin_480p.mp4 -c:v libx264 -pix_fmt yuv420p ~/ai-video/cabin_480p_h264.mp4
-Use code with caution.
-If you would like, I can:
-• Export this documentation as a downloadable Markdown (.md) or PDF file
-• Add an Image-to-Video (I2V) section using the compatible Wan 2.1 I2V GGUF model
+```bash
+ffmpeg -i input.mp4 -c:v libx264 -pix_fmt yuv420p output_h264.mp4
+```

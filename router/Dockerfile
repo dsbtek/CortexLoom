@@ -5,7 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir --default-timeout=100 --retries=5 -r requirements.txt
 
-COPY models.json app.py config.py auth.py ./
+COPY models.json app.py config.py auth.py routing.py ./
 COPY db ./db
 COPY memory ./memory
 COPY routes ./routes

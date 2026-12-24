@@ -109,7 +109,23 @@ services:
       - MEMORY_TOP_K=${MEMORY_TOP_K:-5}
       - COMPACT_MIN_MESSAGES=${COMPACT_MIN_MESSAGES:-8}
       - COMPACT_MIN_TOKENS=${COMPACT_MIN_TOKENS:-650}
+      - VIDEO_GEN_URL=${VIDEO_GEN_URL:-http://video-gen:8080}
+      - AUTO_ROUTE_CLASSIFIER=${AUTO_ROUTE_CLASSIFIER:-false}
     depends_on:
       - llama-3.2-1b
       - qwen2.5-1.5b
       - all-minilm-l6-v2
+
+  video-gen:
+    profiles: ["video"]
+    build:
+      context: ./video-worker
+    container_name: video-gen
+    restart: unless-stopped
+    volumes:
+      - ./models:/models:ro
+      - ./data/videos:/videos:rw
+    environment:
+      - VIDEO_MODELS_DIR=/models/video
+      - VIDEO_OUTPUT_DIR=/videos
+      - VIDEO_THREADS=${VIDEO_THREADS:-4}

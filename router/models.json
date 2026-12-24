@@ -3,10 +3,14 @@
   "models": {
     "llama-3.2-1b": "http://llama-3.2-1b:8080",
     "qwen2.5-1.5b": "http://qwen2.5-1.5b:8080",
-    "all-minilm-l6-v2": "http://all-minilm-l6-v2:8080"
+    "all-minilm-l6-v2": "http://all-minilm-l6-v2:8080",
+    "wan2.1-t2v-1.3b": "http://video-gen:8080"
   },
   "embedding_models": [
     "all-minilm-l6-v2"
+  ],
+  "video_models": [
+    "wan2.1-t2v-1.3b"
   ],
   "agents": {
     "coder": {
