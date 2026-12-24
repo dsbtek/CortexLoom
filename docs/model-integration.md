@@ -10,9 +10,10 @@ Use this guide to connect any backend, frontend, CLI, or mobile application to t
 | **Base URL (same machine)** | `http://localhost:8080/v1` |
 | **Base URL (LAN / other device)** | `http://<HOST_IP>:8080/v1` |
 | **Base URL (another Docker container)** | `http://host.docker.internal:8080/v1` |
+| **Realtime Voice WebSocket** | `ws://localhost:8080/v1/realtime?model=lfm3-audio-2b` *(with `--profile audio`)* |
 | **App Authentication (`AUTH_MODE=dev`)** | Optional for sandbox testing (`api_key="not-needed"`), enforced for registered apps (`Bearer ak_<app>_...`) |
 | **App Authentication (`AUTH_MODE=strict`)** | Mandatory registered `Authorization: Bearer ak_<app>_...` API key |
-| **CORS** | Enabled (`*`), exposes `X-App-Id`, `X-Session-Id`, `X-Memories-Recalled`, `X-Context-Tokens` |
+| **CORS** | Enabled (`*`), exposes `X-App-Id`, `X-Session-Id`, `X-Memories-Recalled`, `X-Context-Tokens`, `X-Router-Prep-Ms`, `X-Routed-Model`, `X-Route-Reason` |
 
 ---
 
@@ -174,13 +175,65 @@ curl -s "http://localhost:8080/v1/usage/users?limit=25" \
   -H "Authorization: Bearer ak_my-saas_..."
 ```
 
+### 5. Request-Based Auto-Routing (`model: "auto"`)
+Pass `"model": "auto"` to `POST /v1/chat/completions` to let the router select the right model or virtual agent automatically from your prompt (set `AUTO_ROUTE_CLASSIFIER=true` in `.env` to enable `llama-3.2-1b` classification for ambiguous prompts):
+
+```python
+raw = client.chat.completions.with_raw_response.create(
+    model="auto",
+    user="user_99",
+    extra_body={"session_id": "chat_001"},
+    messages=[{"role": "user", "content": "Write a PostgreSQL query to find top users by token usage"}],
+)
+print("Routed to:", raw.headers.get("x-routed-model"), "| Reason:", raw.headers.get("x-route-reason"))
+print(raw.parse().choices[0].message.content)
+```
+
+When a prompt requests video generation (e.g. `"Generate a short video of ocean waves..."`) and `--profile video` is active, `model="auto"` queues an async job on `wan2.1-t2v-1.3b` and returns a `video_job` object with `job_id`, `status_url`, and `content_url`.
+
+### 6. Speech-to-Text, Text-to-Speech & Realtime Voice (`--profile audio`)
+Start the stack with `docker compose --profile audio up -d` (see [`docs/stt-tts.md`](stt-tts.md)):
+
+```bash
+# Speech-to-Text (ASR)
+curl -s -X POST http://localhost:8080/v1/audio/transcriptions \
+  -H "Authorization: Bearer ak_my-saas_..." \
+  -F "file=@speech.wav" \
+  -F "model=lfm3-audio-2b" \
+  -F "language=English"
+
+# Text-to-Speech (TTS)
+curl -s -X POST http://localhost:8080/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer ak_my-saas_..." \
+  -d '{"model": "lfm3-audio-2b", "input": "Hello from CortexLoom."}' \
+  --output reply.wav
+```
+
+For live two-way voice chat, connect a WebSocket client to `ws://localhost:8080/v1/realtime?model=lfm3-audio-2b`.
+
+### 7. Async Video Generation (`--profile video`)
+Start the stack with `docker compose --profile video up -d` (see [`docs/video-gen.md`](video-gen.md)):
+
+```bash
+# 1. Queue a video generation job
+curl -s -X POST http://localhost:8080/v1/videos/generations \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer ak_my-saas_..." \
+  -d '{"model": "wan2.1-t2v-1.3b", "prompt": "a drone shot of ocean waves at sunset", "width": 512, "height": 320, "frames": 17}'
+
+# 2. Poll job status & download the rendered MP4
+curl -s http://localhost:8080/v1/videos/<JOB_ID> -H "Authorization: Bearer ak_my-saas_..."
+curl -L -o output.mp4 http://localhost:8080/v1/videos/<JOB_ID>/content -H "Authorization: Bearer ak_my-saas_..."
+```
+
 ---
 
 ## Building an Agentic Application Harness
 
 Small quantized CPU models (`1B–1.5B` with a `2048`-token window) perform dramatically better when orchestrated by a **structured harness** rather than stuffing classification, tool selection, RAG, generation, and validation into one giant prompt.
 
-A harness decomposes each user request into focused stages—routing each stage to the best base model or virtual agent while controlling **`X-Memory-Mode`** so internal scratchpad calls never pollute the user's conversation history.
+A harness decomposes each user request into focused stages—routing each stage to the best base model or virtual agent while controlling **`X-Memory-Mode`** so internal scratchpad calls never pollute the user's conversation history. (For simple single-turn intent routing without a custom client harness, you can pass `model: "auto"` directly to `/v1/chat/completions`.)
 
 ### 1. Reference Harness Pipeline
 
