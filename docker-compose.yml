@@ -133,7 +133,8 @@ services:
 
   lfm3-audio-2b:
     profiles: ["audio"]
-    image: ghcr.io/ggml-org/llama.cpp:server
+    build:
+      context: ./audio-worker
     container_name: lfm3-audio-2b
     restart: unless-stopped
     volumes:
