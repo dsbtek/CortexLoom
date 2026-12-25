@@ -137,12 +137,12 @@ services:
     container_name: lfm3-audio-2b
     restart: unless-stopped
     volumes:
-      - ./models/audio:/models/audio:rw
-    environment:
-      - LLAMA_CACHE=/models/audio
+      - ./models:/models:ro
     command:
-      - -hf
-      - ${AUDIO_HF_MODEL:-LiquidAI/LFM3-Audio-2B-GGUF:Q4_K_M}
+      - -m
+      - /models/audio/${AUDIO_MODEL_FILE:-LFM3-Audio-2B-Q4_K_M.gguf}
+      - --mmproj
+      - /models/audio/${AUDIO_MMPROJ_FILE:-mmproj-LFM3-Audio-2B-Q8_0.gguf}
       - --host
       - 0.0.0.0
       - --port

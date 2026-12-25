@@ -104,14 +104,14 @@ fi
 
 if [[ "$WITH_AUDIO" == true ]]; then
   mkdir -p "$AUDIO_MODELS_DIR"
-  if command -v hf >/dev/null 2>&1; then
-    echo "[download] LiquidAI/LFM3-Audio-2B-GGUF (Q4_K_M + mmproj) via hf"
-    hf download LiquidAI/LFM3-Audio-2B-GGUF --include "*Q4_K_M*" --include "*mmproj*" --local-dir "$AUDIO_MODELS_DIR"
-  elif command -v huggingface-cli >/dev/null 2>&1; then
-    echo "[download] LiquidAI/LFM3-Audio-2B-GGUF (Q4_K_M + mmproj) via huggingface-cli"
-    huggingface-cli download LiquidAI/LFM3-Audio-2B-GGUF --include "*Q4_K_M*" --include "*mmproj*" --local-dir "$AUDIO_MODELS_DIR"
-  else
-    echo "[info] hf/huggingface-cli not installed; lfm3-audio-2b will auto-download into ./models/audio/ on first 'docker compose --profile audio up'"
-  fi
+  download_if_missing \
+    "$AUDIO_MODELS_DIR" \
+    "LFM3-Audio-2B-Q4_K_M.gguf" \
+    "https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF/resolve/main/LFM3-Audio-2B-Q4_K_M.gguf"
+
+  download_if_missing \
+    "$AUDIO_MODELS_DIR" \
+    "mmproj-LFM3-Audio-2B-Q8_0.gguf" \
+    "https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF/resolve/main/mmproj-LFM3-Audio-2B-Q8_0.gguf"
 fi
 
