@@ -231,7 +231,7 @@ curl -L -o output.mp4 http://localhost:8080/v1/videos/<JOB_ID>/content -H "Autho
 
 ## Building an Agentic Application Harness
 
-Small quantized CPU models (`1B–1.5B` with a `2048`-token window) perform dramatically better when orchestrated by a **structured harness** rather than stuffing classification, tool selection, RAG, generation, and validation into one giant prompt.
+Small quantized CPU models (`1B–1.5B` running with an `8192`-token hard ceiling and a `2560`-token soft history budget) perform dramatically better when orchestrated by a **structured harness** rather than stuffing classification, tool selection, RAG, generation, and validation into one giant prompt.
 
 A harness decomposes each user request into focused stages—routing each stage to the best base model or virtual agent while controlling **`X-Memory-Mode`** so internal scratchpad calls never pollute the user's conversation history. (For simple single-turn intent routing without a custom client harness, you can pass `model: "auto"` directly to `/v1/chat/completions`.)
 
@@ -434,8 +434,8 @@ class LocalModelHarness:
             )
             review_notes = critique.choices[0].message.content
 
-        # Proactively compact session if input tokens approach the 2048 ceiling
-        if ctx_tokens >= 1350:
+        # Proactively compact session if input tokens approach the soft working budget (default 2560)
+        if ctx_tokens >= 2200:
             await self.http.post(
                 f"/sessions/{session_id}/compact",
                 headers={"X-User-Id": user_id},
@@ -544,8 +544,8 @@ export class AIModelHarness {
     const memoriesRecalled = Number(res.headers.get("x-memories-recalled") ?? 0);
     const body = await res.json();
 
-    if (ctxTokens >= 1350) {
-      // Fire-and-forget proactive compaction
+    if (ctxTokens >= 2200) {
+      // Fire-and-forget proactive compaction before approaching ROUTER_SOFT_INPUT_BUDGET (2560)
       fetch(`${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/compact`, {
         method: "POST",
         headers: this.headers(userId, undefined, "auto"),
@@ -569,5 +569,6 @@ export class AIModelHarness {
 
 1. **Serialize LLM Stages, Parallelize I/O & Embeddings**: Because `llama-3.2-1b` and `qwen2.5-1.5b` share host CPU cores, run LLM stages sequentially (`classifier` → `coder` → `code-reviewer`) rather than firing parallel `Promise.all` / `asyncio.gather` chat completions that split CPU memory bandwidth. You *can* parallelize `/v1/embeddings` (`all-minilm-l6-v2` takes ~5–15 ms) alongside PostgreSQL/API lookups.
 2. **Keep Scratchpad Calls Stateless (`X-Memory-Mode: off`)**: Internal classification, JSON extraction, query rewriting, and retry loops should always set `memory_mode="off"` so `session_messages` stores only clean user ↔ assistant turns.
-3. **Send Only the Latest User Turn in Stateful Mode**: When `X-Session-Id` is active, send `messages: [{"role": "user", "content": prompt}]` (plus optional per-turn RAG `system` context) instead of re-sending the whole chat array—letting the router's `2048`-token packer manage history, rolling summaries, and prefix-cache alignment.
-4. **Watch `finish_reason` and `X-Context-Tokens`**: Bound `max_tokens` per stage (`24–64` for routing, `180` for JSON extraction, `256–512` for chat), handle `finish_reason === "length"` gracefully, and trigger `POST /v1/sessions/{id}/compact` if `X-Context-Tokens` exceeds `~1350`.
+3. **Send Only the Latest User Turn in Stateful Mode**: When `X-Session-Id` is active, send `messages: [{"role": "user", "content": prompt}]` (plus optional per-turn RAG `system` context) instead of re-sending the whole chat array—letting the router pack prior history within `ROUTER_SOFT_INPUT_BUDGET` (`2560` tokens) for fast CPU prefill while allowing active turns and tool schemas to burst up to `LLAMA_CTX_SIZE` (`8192` tokens).
+4. **Watch `finish_reason` and `X-Context-Tokens`**: Bound `max_tokens` per stage (`24–64` for routing, `180` for JSON extraction, `256–512` for chat), handle `finish_reason === "length"` gracefully, and trigger `POST /v1/sessions/{id}/compact` if `X-Context-Tokens` (which includes `tools` schema overhead) exceeds `~2200`.
+5. **Tool-Calling Guardrails (Native `tools`)**: When sending OpenAI `tools`, do **not** add a custom system prompt describing raw `{"type": "function", "function": ...}` JSON—let `llama-server`'s native chat template format tools so its PEG parser returns valid `tool_calls`. The router automatically sorts `tools` deterministically for KV-cache prefix reuse, defaults `temperature` to `0.15` (`TOOL_CALL_DEFAULT_TEMP`) unless you specify one, preserves `tool_calls`/`tool_call_id` turns, and caps oversized `role: "tool"` outputs at `TOOL_RESULT_MAX_TOKENS` (`1024`).

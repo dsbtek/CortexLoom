@@ -62,6 +62,9 @@ class RouterConfig:
     admin_api_key: str = ""
     app_api_keys_seed: dict[str, str] = field(default_factory=dict)
     ctx_size: int = 2048
+    soft_input_budget: int = 2560
+    tool_result_max_tokens: int = 1024
+    tool_call_default_temp: float = 0.15
     default_completion_reserve: int = 384
     safety_margin_tokens: int = 64
     embedding_model_id: str = "all-minilm-l6-v2"
@@ -162,6 +165,11 @@ def load_config(config_path: Path | None = None) -> RouterConfig:
         admin_api_key=os.getenv("ADMIN_API_KEY", "").strip(),
         app_api_keys_seed={str(k): str(v) for k, v in app_api_keys_seed.items()},
         ctx_size=max(512, int(os.getenv("LLAMA_CTX_SIZE", "2048"))),
+        soft_input_budget=max(0, int(os.getenv("ROUTER_SOFT_INPUT_BUDGET", "2560"))),
+        tool_result_max_tokens=max(128, int(os.getenv("TOOL_RESULT_MAX_TOKENS", "1024"))),
+        tool_call_default_temp=min(
+            1.0, max(0.0, float(os.getenv("TOOL_CALL_DEFAULT_TEMP", "0.15")))
+        ),
         embedding_model_id=os.getenv("EMBEDDING_MODEL_ID", "all-minilm-l6-v2"),
         summary_model_id=os.getenv("SUMMARY_MODEL_ID", "llama-3.2-1b"),
         extractor_model_id=os.getenv("EXTRACTOR_MODEL_ID", "qwen2.5-1.5b"),

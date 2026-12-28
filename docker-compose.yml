@@ -24,6 +24,12 @@ services:
       - "${LLAMA_PARALLEL:-1}"
       - --cache-reuse
       - "${LLAMA_CACHE_REUSE:-64}"
+      - -fa
+      - "${LLAMA_FLASH_ATTN:-on}"
+      - -ctk
+      - "${LLAMA_CACHE_TYPE_K:-q8_0}"
+      - -ctv
+      - "${LLAMA_CACHE_TYPE_V:-q8_0}"
       - --alias
       - llama-3.2-1b
 
@@ -52,6 +58,12 @@ services:
       - "${LLAMA_PARALLEL:-1}"
       - --cache-reuse
       - "${LLAMA_CACHE_REUSE:-64}"
+      - -fa
+      - "${LLAMA_FLASH_ATTN:-on}"
+      - -ctk
+      - "${LLAMA_CACHE_TYPE_K:-q8_0}"
+      - -ctv
+      - "${LLAMA_CACHE_TYPE_V:-q8_0}"
       - --alias
       - qwen2.5-1.5b
 
@@ -102,6 +114,9 @@ services:
       - ADMIN_API_KEY=${ADMIN_API_KEY:-}
       - APP_API_KEYS_JSON=${APP_API_KEYS_JSON:-{}}
       - LLAMA_CTX_SIZE=${LLAMA_CTX_SIZE:-2048}
+      - ROUTER_SOFT_INPUT_BUDGET=${ROUTER_SOFT_INPUT_BUDGET:-2560}
+      - TOOL_RESULT_MAX_TOKENS=${TOOL_RESULT_MAX_TOKENS:-1024}
+      - TOOL_CALL_DEFAULT_TEMP=${TOOL_CALL_DEFAULT_TEMP:-0.15}
       - EMBEDDING_MODEL_ID=${EMBEDDING_MODEL_ID:-all-minilm-l6-v2}
       - SUMMARY_MODEL_ID=${SUMMARY_MODEL_ID:-llama-3.2-1b}
       - EXTRACTOR_MODEL_ID=${EXTRACTOR_MODEL_ID:-qwen2.5-1.5b}

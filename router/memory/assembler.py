@@ -13,12 +13,16 @@ from db.repositories import MemoryRepository, SessionRepository, UsageRepository
 from .embeddings import EmbeddingClient
 from .tokens import (
     BudgetPlan,
+    canonicalize_tools,
     compute_budget_plan,
+    estimate_message_tokens,
     estimate_messages_tokens,
     estimate_tokens,
+    estimate_tools_tokens,
     flatten_message_content,
     pack_recent_history,
     truncate_to_tokens,
+    truncate_tool_message_content,
 )
 
 logger = logging.getLogger("router.memory.assembler")
@@ -48,14 +52,20 @@ def reconcile_client_messages(
 
     Returns (prior_history_messages, new_messages_to_persist).
     """
-    normalized_client = [
-        {
+    normalized_client: list[dict[str, Any]] = []
+    for m in client_conv_messages:
+        text = flatten_message_content(m.get("content"))
+        has_tool_calls = bool(m.get("tool_calls"))
+        if not text.strip() and not has_tool_calls:
+            continue
+        item: dict[str, Any] = {
             "role": str(m.get("role") or "user"),
-            "content": flatten_message_content(m.get("content")),
+            "content": text,
         }
-        for m in client_conv_messages
-        if flatten_message_content(m.get("content")).strip()
-    ]
+        for extra_key in ("tool_calls", "tool_call_id", "name"):
+            if extra_key in m and m[extra_key] is not None:
+                item[extra_key] = m[extra_key]
+        normalized_client.append(item)
     if not normalized_client:
         return stored_messages, []
 
@@ -132,6 +142,10 @@ class ContextAssembler:
         payload: dict[str, Any],
         agent_system_prompt: str | None = None,
     ) -> AssembledContext:
+        if payload.get("tools"):
+            payload["tools"] = canonicalize_tools(payload["tools"])
+        tools_tokens = estimate_tools_tokens(payload.get("tools"))
+
         raw_messages = list(payload.get("messages") or [])
         caller_system_parts: list[str] = []
         caller_conv: list[dict[str, Any]] = []
@@ -140,16 +154,23 @@ class ContextAssembler:
             if not isinstance(m, dict):
                 continue
             role = str(m.get("role") or "user")
+            if role == "tool":
+                m = truncate_tool_message_content(m, self.config.tool_result_max_tokens)
             text = flatten_message_content(m.get("content")).strip()
-            if not text:
+            has_tool_calls = bool(m.get("tool_calls"))
+            if not text and not has_tool_calls:
                 continue
             if role == "system":
                 caller_system_parts.append(text)
             else:
-                caller_conv.append({"role": role, "content": text})
+                msg_copy: dict[str, Any] = {"role": role, "content": text}
+                for extra_key in ("tool_calls", "tool_call_id", "name"):
+                    if extra_key in m and m[extra_key] is not None:
+                        msg_copy[extra_key] = m[extra_key]
+                caller_conv.append(msg_copy)
 
         latest_user_text = next(
-            (m["content"] for m in reversed(caller_conv) if m["role"] == "user"),
+            (m["content"] for m in reversed(caller_conv) if m["role"] == "user" and m["content"]),
             caller_conv[-1]["content"] if caller_conv else "",
         )
 
@@ -164,6 +185,8 @@ class ContextAssembler:
             requested_max_tokens=req_max_int,
             default_completion_reserve=self.config.default_completion_reserve,
             safety_margin=self.config.safety_margin_tokens,
+            soft_input_budget=self.config.soft_input_budget,
+            tools_tokens=tools_tokens,
         )
         if budget.clamped_max_tokens is not None:
             payload["max_tokens"] = budget.clamped_max_tokens
@@ -298,6 +321,7 @@ class ContextAssembler:
         ).strip()
 
         final_messages: list[dict[str, Any]] = []
+        sys_cost = 0
         if combined_system:
             sys_cost = estimate_tokens(combined_system) + 2
             remaining -= sys_cost
@@ -309,18 +333,23 @@ class ContextAssembler:
         max_for_active = max(128, remaining - 32)
         per_msg_cap = max(96, max_for_active // max(1, len(active_turn)))
         for m in active_turn:
-            bounded_text = truncate_to_tokens(m["content"], per_msg_cap)
-            active_cost += estimate_tokens(bounded_text) + 2
-            bounded_active_turn.append({"role": m["role"], "content": bounded_text})
+            bounded_text = truncate_to_tokens(m["content"], per_msg_cap) if m.get("content") else ""
+            bounded_msg: dict[str, Any] = {**m, "role": m["role"], "content": bounded_text}
+            active_cost += estimate_message_tokens(bounded_msg)
+            bounded_active_turn.append(bounded_msg)
 
-        remaining_for_history = max(0, remaining - active_cost)
+        hard_remaining_for_history = max(0, remaining - active_cost)
+        soft_remaining_for_history = max(
+            0, budget.history_budget - 6 - sys_cost - active_cost
+        )
+        remaining_for_history = min(hard_remaining_for_history, soft_remaining_for_history)
         packed_history = pack_recent_history(prior_history, remaining_for_history)
 
         final_messages.extend(packed_history)
         final_messages.extend(bounded_active_turn)
 
         payload["messages"] = final_messages
-        total_input_est = estimate_messages_tokens(final_messages)
+        total_input_est = estimate_messages_tokens(final_messages) + tools_tokens
 
         persist_records = [
             {
@@ -329,6 +358,7 @@ class ContextAssembler:
                 "token_est": estimate_tokens(m["content"]),
             }
             for m in new_to_persist
+            if m.get("role") in {"user", "assistant"} and str(m.get("content") or "").strip()
         ]
 
         return AssembledContext(

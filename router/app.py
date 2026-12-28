@@ -35,10 +35,16 @@ from db.repositories import (
 from memory.assembler import AssembledContext, ContextAssembler
 from memory.embeddings import EmbeddingClient
 from memory.tokens import (
+    canonicalize_tools,
+    compute_budget_plan,
+    estimate_message_tokens,
     estimate_messages_tokens,
     estimate_tokens,
+    estimate_tools_tokens,
     extract_usage_counts,
     flatten_message_content,
+    pack_recent_history,
+    truncate_tool_message_content,
 )
 from memory.worker import MemoryWorker, PostTurnJob
 from routing import _extract_latest_user_prompt, select_target_for_request
@@ -156,6 +162,72 @@ def _inject_stateless_system_prompt(
     else:
         messages.insert(0, {"role": "system", "content": system_prompt})
     payload["messages"] = messages
+
+
+def _apply_tool_and_stateless_guardrails(
+    cfg: RouterConfig,
+    payload: dict[str, Any],
+    *,
+    is_assembled: bool,
+) -> None:
+    """
+    Apply CPU-friendly tool-calling and context guardrails:
+      1. Canonicalize `tools` order for KV-cache prefix reuse and default to low temperature.
+      2. For stateless requests, cap oversized role='tool' outputs, clamp max_tokens,
+         and trim oldest non-system history if messages + tools exceed ctx_size.
+    """
+    if payload.get("tools"):
+        payload["tools"] = canonicalize_tools(payload["tools"])
+        payload.setdefault("temperature", cfg.tool_call_default_temp)
+
+    if is_assembled:
+        return
+
+    raw_messages = [
+        truncate_tool_message_content(m, cfg.tool_result_max_tokens)
+        if isinstance(m, dict)
+        else m
+        for m in (payload.get("messages") or [])
+    ]
+    if not raw_messages:
+        return
+
+    tools_tokens = estimate_tools_tokens(payload.get("tools"))
+    req_max_tokens = payload.get("max_tokens")
+    try:
+        req_max_int = int(req_max_tokens) if req_max_tokens is not None else None
+    except (TypeError, ValueError):
+        req_max_int = None
+
+    budget = compute_budget_plan(
+        ctx_size=cfg.ctx_size,
+        requested_max_tokens=req_max_int,
+        default_completion_reserve=cfg.default_completion_reserve,
+        safety_margin=cfg.safety_margin_tokens,
+        soft_input_budget=cfg.soft_input_budget,
+        tools_tokens=tools_tokens,
+    )
+    if budget.clamped_max_tokens is not None:
+        payload["max_tokens"] = budget.clamped_max_tokens
+
+    dict_messages = [m for m in raw_messages if isinstance(m, dict)]
+    if estimate_messages_tokens(dict_messages) <= budget.input_budget:
+        payload["messages"] = raw_messages
+        return
+
+    system_msgs = [m for m in dict_messages if m.get("role") == "system"]
+    conv_msgs = [m for m in dict_messages if m.get("role") != "system"]
+    if not conv_msgs:
+        payload["messages"] = raw_messages
+        return
+
+    sys_cost = sum(estimate_message_tokens(m) for m in system_msgs) + 3
+    active_tail = [conv_msgs[-1]]
+    prior = conv_msgs[:-1]
+    active_cost = estimate_message_tokens(active_tail[0])
+    remaining = max(0, budget.input_budget - sys_cost - active_cost)
+    packed_prior = pack_recent_history(prior, remaining)
+    payload["messages"] = [*system_msgs, *packed_prior, *active_tail]
 
 
 async def _safe_record_usage(
@@ -526,6 +598,9 @@ def create_app(
         else:
             _inject_stateless_system_prompt(payload, agent_sys_prompt)
 
+        _apply_tool_and_stateless_guardrails(
+            cfg, payload, is_assembled=assembled is not None
+        )
         payload.setdefault("cache_prompt", True)
         prep_ms = (time.perf_counter() - prep_start) * 1000.0
         extra_headers: dict[str, str] = {

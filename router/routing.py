@@ -171,6 +171,10 @@ async def select_target_for_request(
         if audio_id in config.models and (not allowed_models or audio_id in allowed_models):
             return RouteDecision(target_id=audio_id, modality="chat", reason="rule:audio")
 
+    if payload.get("tools"):
+        chosen = _pick_available(config, "qwen2.5-1.5b", allowed_models)
+        return RouteDecision(target_id=chosen, modality="chat", reason="rule:tools")
+
     rule_checks = (
         (_REVIEW_PATTERN, "code-reviewer", "rule:review"),
         (_SQL_PATTERN, "sql-assistant", "rule:sql"),
